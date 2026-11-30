@@ -1,0 +1,30 @@
+{
+  "name": "gravity-brawl",
+  "version": "0.1.0",
+  "private": true,
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "concurrently -n server,web -c cyan,magenta \"npm --workspace=@gravity-brawl/game-server run dev\" \"npm --workspace=@gravity-brawl/web run dev\"",
+    "build": "npm run build:packages && npm --workspace=@gravity-brawl/game-server run build && npm --workspace=@gravity-brawl/web run build",
+    "build:packages": "npm --workspace=@gravity-brawl/shared run build && npm --workspace=@gravity-brawl/game-core run build",
+    "lint": "eslint .",
+    "typecheck": "npm --workspace=@gravity-brawl/shared run typecheck && npm --workspace=@gravity-brawl/game-core run typecheck && npm --workspace=@gravity-brawl/game-server run typecheck && npm --workspace=@gravity-brawl/web run typecheck",
+    "test:unit": "npm --workspace=@gravity-brawl/shared run test && npm --workspace=@gravity-brawl/game-core run test",
+    "test:integration": "npm --workspace=@gravity-brawl/game-server run test",
+    "test:e2e": "npm --workspace=@gravity-brawl/web run test:e2e"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.21.0",
+    "concurrently": "^9.1.2",
+    "eslint": "^9.21.0",
+    "typescript": "^5.7.3",
+    "typescript-eslint": "^8.25.0",
+    "vitest": "^3.0.7"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

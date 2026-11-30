@@ -1,0 +1,28 @@
+# Antigravity agent files - may contain private configuration
+.agents/
+
+# Node.js & TypeScript
+node_modules/
+dist/
+build/
+*.tsbuildinfo
+coverage/
+*.log
+.env
+.env.*
+!.env.example
+
+# Next.js
+.next/
+out/
+next-env.d.ts
+
+# Playwright
+playwright-report/
+test-results/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.tmp
+*.swp
