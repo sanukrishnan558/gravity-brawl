@@ -4,6 +4,7 @@ import cors from "cors";
 import { Server } from "colyseus";
 import { WebSocketTransport } from "@colyseus/ws-transport";
 import { createLogger, TickMetricsTracker } from "./observability/logger.js";
+import { GravityBrawlRoom } from "./rooms/GravityBrawlRoom.js";
 import type pino from "pino";
 
 export interface BootstrapOptions {
@@ -60,6 +61,11 @@ export function createGameServerApp(options: BootstrapOptions = {}): ServerConte
     transport: new WebSocketTransport({
       server: httpServer
     })
+  });
+
+  gameServer.define("gravity_brawl", GravityBrawlRoom, {
+    logger,
+    tickMetrics
   });
 
   return {
