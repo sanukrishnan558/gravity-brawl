@@ -24,21 +24,21 @@ export const DEFAULT_GAME_CONFIG: Readonly<GameConfig> = {
   privateCompletedTtlMs: 120 * 1000, // 120 s completed private room inactivity TTL
 
   // Tunable physics & combat defaults
-  arenaRadius: 520,
+  arenaRadius: 400,
   playerRadius: 22,
-  spawnRingRadius: 280,
-  gravityAccel: 340,
-  moveAccel: 1150,
-  linearDamping: 4.2,
-  maxMoveSpeed: 310,
-  dashSpeed: 760,
+  spawnRingRadius: 220,
+  gravityAccel: 560,
+  moveAccel: 1100,
+  linearDamping: 2.6,
+  maxMoveSpeed: 300,
+  dashSpeed: 800,
   dashDurationTicks: 10,
   dashCooldownTicks: 120,
-  shoveRange: 78,
-  shoveHalfAngleDeg: 55,
-  shoveImpulse: 540,
+  shoveRange: 88,
+  shoveHalfAngleDeg: 60,
+  shoveImpulse: 760,
   shoveActiveTicks: 4,
-  shoveCooldownTicks: 72
+  shoveCooldownTicks: 66
 };
 
 export const GRAVITY_CYCLE: readonly GravityDirection[] = [
