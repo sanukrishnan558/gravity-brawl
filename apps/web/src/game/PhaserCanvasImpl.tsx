@@ -44,7 +44,7 @@ export default function PhaserCanvasImpl({
     sceneRef.current = scene;
 
     const game = new Phaser.Game({
-      type: Phaser.AUTO,
+      type: Phaser.CANVAS,
       parent,
       width: 1040,
       height: 1040,

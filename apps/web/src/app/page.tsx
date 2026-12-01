@@ -184,6 +184,7 @@ export default function HomePage() {
       const client = new GravityBrawlGameClient();
       clientRef.current = client;
       setHasVotedRematch(false);
+      setLastCombatEvent(null);
       setLastRoundEnded(null);
       setLastMatchEnded(null);
       setReconnecting(false);
@@ -272,6 +273,9 @@ export default function HomePage() {
     setSnapshot(null);
     setMySlotIndex(-1);
     setIsSpectator(false);
+    setLastCombatEvent(null);
+    setLastRoundEnded(null);
+    setLastMatchEnded(null);
     setReconnecting(false);
     setReconnectError(null);
     setScreen("menu");

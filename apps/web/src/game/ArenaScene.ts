@@ -91,7 +91,7 @@ export class ArenaScene extends Phaser.Scene {
   }
 
   handleCombatEvent(evt: CombatEvent): void {
-    if (!this.scene.isActive() || !this.latestSnapshot) return;
+    if (!this.scene || !this.sys?.isActive() || !this.latestSnapshot) return;
     const source = this.latestSnapshot.combatants[evt.sourceSlot];
     if (!source) return;
 
