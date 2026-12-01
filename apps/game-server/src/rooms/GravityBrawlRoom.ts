@@ -1,4 +1,4 @@
-import { Room, type Client } from "colyseus";
+import { Room, ServerError, type AuthContext, type Client } from "colyseus";
 import {
   ClientMessageType,
   DEFAULT_GAME_CONFIG,
@@ -21,6 +21,7 @@ import {
   createInitialMatchState,
   createSeededRng,
   decideBotAction,
+  evaluateRoundOutcome,
   resetRoundState,
   stepSimulation,
   type MatchSimulationState,
@@ -30,8 +31,10 @@ import {
   CombatantSchema,
   GravityBrawlSchema,
   PlayerSlotSchema,
+  SpectatorSchema,
   type ServerSlotAuthRecord
 } from "./SchemaState.js";
+import { ReconnectManager } from "./ReconnectManager.js";
 import { createLogger, type TickMetricsTracker } from "../observability/logger.js";
 import type { RoomRegistry } from "./RoomRegistry.js";
 import type pino from "pino";
@@ -85,8 +88,12 @@ export class GravityBrawlRoom extends Room<GravityBrawlSchema> {
   protected accumulatorMs = 0;
   protected patchTickCounter = 0;
   protected phaseTicksRemaining = 0;
+  protected waitingIdleTicksRemaining = 0;
+  protected privateCompletedTicksRemaining = 0;
   protected fixedWallIntervalMs: number | null = null;
   protected testTicksPerInterval = 1;
+  protected reconnectManager = new ReconnectManager(5);
+  protected slotOriginalNames: string[] = [];
 
   override onCreate(options: RoomCreateOptions = {}): void {
     this.config = { ...DEFAULT_GAME_CONFIG, ...(options.configOverrides ?? {}) };
@@ -114,6 +121,10 @@ export class GravityBrawlRoom extends Room<GravityBrawlSchema> {
       this.phaseTicksRemaining = this.config.publicQueueBackfillTicks;
       schema.phaseTimerTicks = this.phaseTicksRemaining;
     }
+    this.waitingIdleTicksRemaining = Math.max(
+      1,
+      Math.round((this.config.waitingIdleTtlMs / 1000) * this.config.tickRateHz)
+    );
 
     this.simState = createInitialMatchState(
       this.config,
@@ -140,6 +151,7 @@ export class GravityBrawlRoom extends Room<GravityBrawlSchema> {
         rematchVoted: false,
         connectedAtMs: 0
       });
+      this.slotOriginalNames.push("");
 
       this.cachedBotInputs.push({
         seq: 0,
@@ -260,6 +272,12 @@ export class GravityBrawlRoom extends Room<GravityBrawlSchema> {
       if (!auth) return;
 
       auth.rematchVoted = parsed.data.ready;
+      if (this.state.visibility === "private") {
+        this.privateCompletedTicksRemaining = Math.max(
+          1,
+          Math.round((this.config.privateCompletedTtlMs / 1000) * this.config.tickRateHz)
+        );
+      }
       this.evaluateMatchResultsRematch();
     });
 
@@ -269,19 +287,60 @@ export class GravityBrawlRoom extends Room<GravityBrawlSchema> {
     });
   }
 
-  override onJoin(client: Client, options: ClientJoinOptions = {}): void {
+  override onAuth(_client: Client, options: ClientJoinOptions = {}, context?: AuthContext): unknown {
+    if (this.state.phase === "closed") {
+      throw new ServerError(410, "ROOM_CLOSED");
+    }
+
+    if (options.mode === "reconnect") {
+      const ip = (context as { ip?: string } | undefined)?.ip ?? "local";
+      const rateKey = `${this.roomId}:${ip}`;
+      if (this.reconnectManager.isRateLimited(rateKey)) {
+        throw new ServerError(429, "RATE_LIMITED");
+      }
+
+      const token = typeof options.reconnectToken === "string" ? options.reconnectToken : "";
+      for (const auth of this.slotAuth) {
+        if (
+          auth.reservedHumanSessionId !== null &&
+          this.reconnectManager.verifyToken(token, auth.reconnectTokenHash)
+        ) {
+          this.reconnectManager.clearInvalidAttempts(rateKey);
+          return { reconnectSlotIndex: auth.slotIndex };
+        }
+      }
+
+      this.reconnectManager.recordInvalidAttempt(rateKey);
+      throw new ServerError(401, "INVALID_RECONNECT_TOKEN");
+    }
+
     if (this.state.phase !== "waiting") {
-      throw new Error("MATCH_IN_PROGRESS");
+      throw new ServerError(409, "MATCH_IN_PROGRESS");
+    }
+
+    return { reconnectSlotIndex: -1 };
+  }
+
+  override onJoin(client: Client, options: ClientJoinOptions = {}, authData?: { reconnectSlotIndex?: number }): void {
+    const reconnectSlot = authData?.reconnectSlotIndex ?? -1;
+    if (reconnectSlot >= 0) {
+      this.completeReconnectJoin(client, reconnectSlot);
+      return;
+    }
+
+    if (this.state.phase !== "waiting") {
+      throw new ServerError(409, "MATCH_IN_PROGRESS");
     }
 
     const freeIdx = this.findFirstEmptySlot();
     if (freeIdx === -1) {
-      throw new Error("ROOM_FULL");
+      throw new ServerError(409, "ROOM_FULL");
     }
 
     const slot = this.state.slots.get(String(freeIdx))!;
     const auth = this.slotAuth[freeIdx]!;
     const displayName = sanitizeDisplayName(options.displayName ?? "", freeIdx + 1001);
+    const { token, tokenHash } = this.reconnectManager.issueToken();
 
     slot.participantType = "human";
     slot.displayName = displayName;
@@ -290,9 +349,11 @@ export class GravityBrawlRoom extends Room<GravityBrawlSchema> {
     slot.eliminations = 0;
     slot.graceRemainingTicks = 0;
     slot.spectatingActiveRound = false;
+    this.slotOriginalNames[freeIdx] = displayName;
 
     auth.sessionId = client.sessionId;
     auth.reservedHumanSessionId = client.sessionId;
+    auth.reconnectTokenHash = tokenHash;
     auth.connectedAtMs = Date.now();
     auth.rematchVoted = false;
 
@@ -313,13 +374,83 @@ export class GravityBrawlRoom extends Room<GravityBrawlSchema> {
       lastSeq: 0
     });
 
+    client.send(ServerEventType.SESSION_ASSIGNED, {
+      slotIndex: freeIdx,
+      reconnectToken: token,
+      isSpectator: false
+    });
+
     this.logger.info({ roomId: this.roomId, slotIndex: freeIdx }, "Human joined waiting room");
+  }
+
+  protected completeReconnectJoin(client: Client, slotIdx: number): void {
+    const slot = this.state.slots.get(String(slotIdx))!;
+    const auth = this.slotAuth[slotIdx]!;
+
+    // Immediately rotate reconnectToken so prior token is rejected if replayed
+    const rotatedToken = this.reconnectManager.rotateToken(auth);
+    auth.sessionId = client.sessionId;
+    auth.reservedHumanSessionId = client.sessionId;
+    slot.graceRemainingTicks = 0;
+
+    // Remove any stale spectator record for this slot
+    for (const [key, sp] of this.state.spectators.entries()) {
+      if (sp.slotIndex === slotIdx) {
+        this.state.spectators.delete(key);
+      }
+    }
+
+    this.clientInputs.set(client.sessionId, {
+      windowStartMs: Date.now(),
+      count: 0,
+      moveX: 0,
+      moveY: 0,
+      aimX: 1,
+      aimY: 0,
+      dashQueued: false,
+      shoveQueued: false,
+      lastSeq: 0
+    });
+
+    const isReplacementBotActive = slot.participantType === "bot";
+    const isCombatantEliminatedInRound =
+      this.state.phase === "playing" && !(this.simState.combatants[slotIdx]?.alive ?? false);
+
+    if (isReplacementBotActive) {
+      slot.spectatingActiveRound = true;
+      const spectator = new SpectatorSchema();
+      spectator.sessionKey = client.sessionId;
+      spectator.slotIndex = slotIdx;
+      spectator.displayName = this.slotOriginalNames[slotIdx] || `Pilot-${slotIdx + 1}`;
+      this.state.spectators.set(client.sessionId, spectator);
+    } else {
+      slot.participantType = "human";
+      slot.connectionStatus = "connected";
+      slot.spectatingActiveRound = false;
+    }
+
+    if (this.state.hostSlot === -1 && !isReplacementBotActive) {
+      this.state.hostSlot = slotIdx;
+      slot.isHost = true;
+    }
+
+    const isSpectator = isReplacementBotActive || isCombatantEliminatedInRound;
+    client.send(ServerEventType.SESSION_ASSIGNED, {
+      slotIndex: slotIdx,
+      reconnectToken: rotatedToken,
+      isSpectator
+    });
+
+    this.logger.info({ roomId: this.roomId, slotIndex: slotIdx, isSpectator }, "Player reconnected");
   }
 
   override onLeave(client: Client, consented: boolean): void {
     this.clientInputs.delete(client.sessionId);
     const slotIdx = this.findSlotBySession(client.sessionId);
     if (slotIdx === -1) return;
+
+    // Clean any spectator entry for this session
+    this.state.spectators.delete(client.sessionId);
 
     if (consented || this.state.phase === "waiting") {
       const wasHost = slotIdx === this.state.hostSlot;
@@ -330,7 +461,7 @@ export class GravityBrawlRoom extends Room<GravityBrawlSchema> {
       }
       this.reassignHostIfNeeded();
       this.registry?.syncHumanCount(this.roomId, this.countOccupiedHumanSlots());
-      if (this.countConnectedHumans() === 0) {
+      if (this.countActiveRoomRetention() === 0) {
         this.closeRoom("NO_HUMANS");
         return;
       }
@@ -340,13 +471,21 @@ export class GravityBrawlRoom extends Room<GravityBrawlSchema> {
       return;
     }
 
+    // Unexpected network disconnect during active match:
+    // Preserve slot + reconnectTokenHash and start 10-second grace timer under normal physics.
     const slot = this.state.slots.get(String(slotIdx))!;
-    slot.connectionStatus = "disconnected";
-    if (this.state.phase === "playing") {
-      const c = this.simState.combatants[slotIdx];
-      if (c) c.alive = false;
+    const auth = this.slotAuth[slotIdx]!;
+    auth.sessionId = null;
+
+    if (slot.spectatingActiveRound) {
+      slot.spectatingActiveRound = false;
+    } else if (slot.participantType === "human") {
+      slot.connectionStatus = "disconnected";
+      slot.graceRemainingTicks = this.config.reconnectGraceTicks;
     }
-    if (this.countConnectedHumans() === 0) {
+
+    this.reassignHostIfNeeded();
+    if (this.countActiveRoomRetention() === 0) {
       this.closeRoom("NO_HUMANS");
     }
   }
@@ -354,8 +493,18 @@ export class GravityBrawlRoom extends Room<GravityBrawlSchema> {
   protected handleExplicitLeave(client: Client): void {
     const slotIdx = this.findSlotBySession(client.sessionId);
     const wasHost = slotIdx !== -1 && slotIdx === this.state.hostSlot;
+    this.state.spectators.delete(client.sessionId);
     if (slotIdx !== -1) {
-      this.vacateSlot(slotIdx);
+      const slot = this.state.slots.get(String(slotIdx))!;
+      if (slot.participantType === "bot") {
+        // Returning spectator explicitly left while replacement bot was playing: clear reservation only
+        const auth = this.slotAuth[slotIdx]!;
+        auth.sessionId = null;
+        this.reconnectManager.invalidateToken(auth);
+        slot.spectatingActiveRound = false;
+      } else {
+        this.vacateSlot(slotIdx);
+      }
     }
     client.leave(1000);
     if (this.state.visibility === "private" && this.state.phase === "match_results" && wasHost) {
@@ -366,7 +515,7 @@ export class GravityBrawlRoom extends Room<GravityBrawlSchema> {
       this.reassignHostIfNeeded();
       this.registry?.syncHumanCount(this.roomId, this.countOccupiedHumanSlots());
     }
-    if (this.countConnectedHumans() === 0) {
+    if (this.countActiveRoomRetention() === 0) {
       this.closeRoom("NO_HUMANS");
       return;
     }
@@ -419,8 +568,7 @@ export class GravityBrawlRoom extends Room<GravityBrawlSchema> {
     }
     if (auth) {
       auth.sessionId = null;
-      auth.reservedHumanSessionId = null;
-      auth.reconnectTokenHash = null;
+      this.reconnectManager.invalidateToken(auth);
       auth.rematchVoted = false;
     }
     if (combatant) {
@@ -552,6 +700,18 @@ export class GravityBrawlRoom extends Room<GravityBrawlSchema> {
     this.state.phase = phase;
     this.phaseTicksRemaining = timerTicks;
     this.state.phaseTimerTicks = timerTicks;
+    if (phase === "waiting") {
+      this.waitingIdleTicksRemaining = Math.max(
+        1,
+        Math.round((this.config.waitingIdleTtlMs / 1000) * this.config.tickRateHz)
+      );
+    }
+    if (phase === "match_results" && this.state.visibility === "private") {
+      this.privateCompletedTicksRemaining = Math.max(
+        1,
+        Math.round((this.config.privateCompletedTtlMs / 1000) * this.config.tickRateHz)
+      );
+    }
     this.registry?.updateRoomState(this.roomId, phase, this.countOccupiedHumanSlots());
   }
 
@@ -582,20 +742,152 @@ export class GravityBrawlRoom extends Room<GravityBrawlSchema> {
     }
   }
 
+  protected stepGraceTimers(phase: RoomPhase): boolean {
+    let anyExpiredMidRound = false;
+    for (let i = 0; i < this.config.maxSlots; i++) {
+      const slot = this.state.slots.get(String(i))!;
+      if (slot.connectionStatus === "disconnected" && slot.graceRemainingTicks > 0) {
+        slot.graceRemainingTicks -= 1;
+        if (slot.graceRemainingTicks === 0 && phase === "playing") {
+          const combatant = this.simState.combatants[i];
+          if (combatant && combatant.alive) {
+            combatant.alive = false;
+            anyExpiredMidRound = true;
+          }
+        }
+      }
+    }
+    return anyExpiredMidRound;
+  }
+
+  protected prepareNextRoundSlots(): void {
+    for (let i = 0; i < this.config.maxSlots; i++) {
+      const slot = this.state.slots.get(String(i))!;
+      const auth = this.slotAuth[i]!;
+
+      // 1. Returning human who was spectating an active replacement-bot round reclaims slot
+      if (slot.spectatingActiveRound && auth.sessionId !== null) {
+        slot.participantType = "human";
+        slot.displayName = this.slotOriginalNames[i] || `Pilot-${i + 1}`;
+        slot.connectionStatus = "connected";
+        slot.spectatingActiveRound = false;
+        slot.graceRemainingTicks = 0;
+        for (const [key, sp] of this.state.spectators.entries()) {
+          if (sp.slotIndex === i) {
+            this.state.spectators.delete(key);
+          }
+        }
+        const client = this.clients.find((c) => c.sessionId === auth.sessionId);
+        if (client) {
+          const newToken = this.reconnectManager.rotateToken(auth);
+          client.send(ServerEventType.SESSION_ASSIGNED, {
+            slotIndex: i,
+            reconnectToken: newToken,
+            isSpectator: false
+          });
+        }
+        continue;
+      }
+
+      // 2. Disconnected human whose 10s grace expired before round start gets pre-round bot fill
+      //    retaining slot roundWins & reservedHumanSessionId for future spectator return
+      if (
+        slot.participantType === "human" &&
+        slot.connectionStatus === "disconnected" &&
+        slot.graceRemainingTicks === 0
+      ) {
+        slot.participantType = "bot";
+        slot.displayName = `Bot-${i + 1}`;
+        slot.isHost = false;
+        slot.connectionStatus = "bot";
+        slot.spectatingActiveRound = false;
+      }
+    }
+    this.reassignHostIfNeeded();
+  }
+
+  protected finalizeRoundEnd(
+    roundWinnerSlot: number | null,
+    isDraw: boolean,
+    matchWinnerSlot: number | null
+  ): void {
+    const standings = [];
+    for (let i = 0; i < this.config.maxSlots; i++) {
+      const slot = this.state.slots.get(String(i))!;
+      const simSlot = this.simState.slots[i]!;
+      slot.roundWins = simSlot.roundWins;
+      slot.eliminations = simSlot.eliminations;
+      if (slot.participantType !== "empty") {
+        standings.push({
+          slotIndex: i,
+          displayName: slot.displayName,
+          roundWins: slot.roundWins,
+          eliminations: slot.eliminations
+        });
+      }
+    }
+
+    const roundPayload: RoundEndedEvent = {
+      roundNumber: this.simState.roundNumber,
+      winnerSlot: roundWinnerSlot,
+      isDraw,
+      standings
+    };
+    this.state.winnerSlot = roundWinnerSlot ?? -1;
+    this.broadcast(ServerEventType.ROUND_ENDED, roundPayload);
+
+    if (matchWinnerSlot !== null) {
+      const matchPayload: MatchEndedEvent = {
+        winnerSlot: matchWinnerSlot,
+        finalStandings: standings.map((s) => ({
+          slotIndex: s.slotIndex,
+          displayName: s.displayName ?? `Slot-${s.slotIndex + 1}`,
+          roundWins: s.roundWins,
+          eliminations: s.eliminations
+        }))
+      };
+      this.enterPhase(
+        "match_results",
+        this.state.visibility === "public" ? this.config.publicRematchWaitTicks : 0
+      );
+      this.broadcast(ServerEventType.MATCH_ENDED, matchPayload);
+    } else {
+      this.enterPhase("round_results", this.config.roundResultsTicks);
+    }
+  }
+
   protected stepSingleTick(): void {
     const phase = this.state.phase as RoomPhase;
 
-    if (
-      phase === "waiting" &&
-      this.state.visibility === "public" &&
-      this.countConnectedHumans() >= 1 &&
-      this.phaseTicksRemaining > 0
-    ) {
-      this.phaseTicksRemaining = Math.max(0, this.phaseTicksRemaining - 1);
-      this.state.phaseTimerTicks = this.phaseTicksRemaining;
-      if (this.phaseTicksRemaining === 0) {
-        this.startMatchWithBotBackfill();
+    if (phase === "waiting") {
+      if (this.waitingIdleTicksRemaining > 0) {
+        this.waitingIdleTicksRemaining -= 1;
+        if (this.waitingIdleTicksRemaining === 0) {
+          this.closeRoom("WAITING_IDLE_TTL");
+          return;
+        }
       }
+      if (
+        this.state.visibility === "public" &&
+        this.countConnectedHumans() >= 1 &&
+        this.phaseTicksRemaining > 0
+      ) {
+        this.phaseTicksRemaining = Math.max(0, this.phaseTicksRemaining - 1);
+        this.state.phaseTimerTicks = this.phaseTicksRemaining;
+        if (this.phaseTicksRemaining === 0) {
+          this.startMatchWithBotBackfill();
+        }
+      }
+      return;
+    }
+
+    const graceExpiredMidRound = this.stepGraceTimers(phase);
+
+    if (
+      (phase === "countdown" || phase === "playing" || phase === "round_results") &&
+      this.countActiveRoomRetention() === 0
+    ) {
+      this.closeRoom("NO_HUMANS");
       return;
     }
 
@@ -603,6 +895,7 @@ export class GravityBrawlRoom extends Room<GravityBrawlSchema> {
       this.phaseTicksRemaining = Math.max(0, this.phaseTicksRemaining - 1);
       this.state.phaseTimerTicks = this.phaseTicksRemaining;
       if (this.phaseTicksRemaining === 0) {
+        this.prepareNextRoundSlots();
         resetRoundState(
           this.simState,
           this.config,
@@ -611,6 +904,13 @@ export class GravityBrawlRoom extends Room<GravityBrawlSchema> {
             return s !== undefined && s.participantType !== "empty";
           })
         );
+        // Preserve slot-owned roundWins & eliminations inside simState
+        for (let i = 0; i < this.config.maxSlots; i++) {
+          const slot = this.state.slots.get(String(i))!;
+          const simSlot = this.simState.slots[i]!;
+          simSlot.roundWins = slot.roundWins;
+          simSlot.eliminations = slot.eliminations;
+        }
         this.enterPhase("playing", 0);
         this.syncFromSimState();
       }
@@ -618,6 +918,19 @@ export class GravityBrawlRoom extends Room<GravityBrawlSchema> {
     }
 
     if (phase === "playing") {
+      if (graceExpiredMidRound) {
+        const earlyOutcome = evaluateRoundOutcome(this.simState, this.config);
+        if (earlyOutcome.roundEnded) {
+          this.syncFromSimState();
+          this.finalizeRoundEnd(
+            earlyOutcome.winnerSlot,
+            earlyOutcome.isDraw,
+            earlyOutcome.matchWinnerSlot
+          );
+          return;
+        }
+      }
+
       const inputs = this.collectTickInputs();
       const res = stepSimulation(this.simState, inputs, this.config);
 
@@ -636,49 +949,7 @@ export class GravityBrawlRoom extends Room<GravityBrawlSchema> {
       this.syncFromSimState();
 
       if (res.roundEnded) {
-        const standings = [];
-        for (let i = 0; i < this.config.maxSlots; i++) {
-          const slot = this.state.slots.get(String(i))!;
-          const simSlot = this.simState.slots[i]!;
-          slot.roundWins = simSlot.roundWins;
-          slot.eliminations = simSlot.eliminations;
-          if (slot.participantType !== "empty") {
-            standings.push({
-              slotIndex: i,
-              displayName: slot.displayName,
-              roundWins: slot.roundWins,
-              eliminations: slot.eliminations
-            });
-          }
-        }
-
-        const roundPayload: RoundEndedEvent = {
-          roundNumber: this.simState.roundNumber,
-          winnerSlot: res.roundWinnerSlot,
-          isDraw: res.isDraw,
-          standings
-        };
-        this.state.winnerSlot = res.roundWinnerSlot ?? -1;
-        this.broadcast(ServerEventType.ROUND_ENDED, roundPayload);
-
-        if (res.matchWinnerSlot !== null) {
-          const matchPayload: MatchEndedEvent = {
-            winnerSlot: res.matchWinnerSlot,
-            finalStandings: standings.map((s) => ({
-              slotIndex: s.slotIndex,
-              displayName: s.displayName ?? `Slot-${s.slotIndex + 1}`,
-              roundWins: s.roundWins,
-              eliminations: s.eliminations
-            }))
-          };
-          this.enterPhase(
-            "match_results",
-            this.state.visibility === "public" ? this.config.publicRematchWaitTicks : 0
-          );
-          this.broadcast(ServerEventType.MATCH_ENDED, matchPayload);
-        } else {
-          this.enterPhase("round_results", this.config.roundResultsTicks);
-        }
+        this.finalizeRoundEnd(res.roundWinnerSlot, res.isDraw, res.matchWinnerSlot);
       }
       return;
     }
@@ -695,15 +966,22 @@ export class GravityBrawlRoom extends Room<GravityBrawlSchema> {
       return;
     }
 
-    if (phase === "match_results" && this.state.visibility === "public" && this.phaseTicksRemaining > 0) {
-      this.phaseTicksRemaining = Math.max(0, this.phaseTicksRemaining - 1);
-      this.state.phaseTimerTicks = this.phaseTicksRemaining;
-      if (this.phaseTicksRemaining === 0) {
-        const voters = this.slotAuth.filter((a) => a.rematchVoted);
-        if (voters.length > 0) {
-          this.startMatchWithBotBackfill(true);
-        } else {
-          this.closeRoom("REMATCH_EXPIRED");
+    if (phase === "match_results") {
+      if (this.state.visibility === "public" && this.phaseTicksRemaining > 0) {
+        this.phaseTicksRemaining = Math.max(0, this.phaseTicksRemaining - 1);
+        this.state.phaseTimerTicks = this.phaseTicksRemaining;
+        if (this.phaseTicksRemaining === 0) {
+          const voters = this.slotAuth.filter((a) => a.rematchVoted);
+          if (voters.length > 0) {
+            this.startMatchWithBotBackfill(true);
+          } else {
+            this.closeRoom("REMATCH_EXPIRED");
+          }
+        }
+      } else if (this.state.visibility === "private" && this.privateCompletedTicksRemaining > 0) {
+        this.privateCompletedTicksRemaining -= 1;
+        if (this.privateCompletedTicksRemaining === 0) {
+          this.closeRoom("PRIVATE_COMPLETED_TTL");
         }
       }
     }
@@ -862,5 +1140,24 @@ export class GravityBrawlRoom extends Room<GravityBrawlSchema> {
       }
     }
     return count;
+  }
+
+  protected countActiveGraceTimers(): number {
+    let count = 0;
+    for (let i = 0; i < this.config.maxSlots; i++) {
+      const s = this.state.slots.get(String(i));
+      if (s?.connectionStatus === "disconnected" && s.graceRemainingTicks > 0) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  protected countActiveRoomRetention(): number {
+    return (
+      this.countConnectedHumans() +
+      this.state.spectators.size +
+      this.countActiveGraceTimers()
+    );
   }
 }

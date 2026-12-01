@@ -22,7 +22,7 @@ export function getWsServerUrl(): string {
   return process.env.NEXT_PUBLIC_GAME_WS_URL ?? "ws://localhost:2567";
 }
 
-interface StoredReconnectSession {
+export interface StoredReconnectSession {
   roomId: string;
   reconnectToken: string;
   displayName: string;

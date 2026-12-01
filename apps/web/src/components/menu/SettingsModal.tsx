@@ -1,5 +1,7 @@
 "use client";
 
+import { useEffect, useRef } from "react";
+
 interface SettingsModalProps {
   open: boolean;
   muted: boolean;
@@ -17,23 +19,40 @@ export function SettingsModal({
   onToggleReducedMotion,
   onClose
 }: SettingsModalProps) {
+  const closeButtonRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    closeButtonRef.current?.focus();
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", handleKey);
+    return () => window.removeEventListener("keydown", handleKey);
+  }, [open, onClose]);
+
   if (!open) return null;
 
   return (
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="Settings and Controls"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-space-950/80 p-4 backdrop-blur-sm"
+      aria-labelledby="settings-modal-title"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-space-950/85 p-4 backdrop-blur-sm"
     >
-      <div className="max-w-lg w-full rounded-2xl border-2 border-cyan-500/50 bg-space-900 p-6 shadow-2xl">
+      <div className="max-h-[90vh] overflow-y-auto max-w-lg w-full rounded-2xl border-2 border-cyan-400/60 bg-space-900 p-6 shadow-2xl">
         <div className="flex items-center justify-between border-b border-slate-700 pb-3">
-          <h2 className="text-xl font-extrabold text-white">Settings &amp; Control Guide</h2>
+          <h2 id="settings-modal-title" className="text-xl font-extrabold text-white">
+            Settings &amp; Control Guide
+          </h2>
           <button
+            ref={closeButtonRef}
             type="button"
             onClick={onClose}
             aria-label="Close Settings"
-            className="rounded-lg border border-slate-600 bg-space-950 px-3 py-1 text-sm font-bold text-slate-100 hover:bg-space-800"
+            className="rounded-lg border border-slate-500 bg-space-950 px-3 py-1 text-sm font-bold text-slate-100 hover:bg-space-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300"
           >
             Close
           </button>
