@@ -5,6 +5,9 @@ import { Server } from "colyseus";
 import { WebSocketTransport } from "@colyseus/ws-transport";
 import { createLogger, TickMetricsTracker } from "./observability/logger.js";
 import { GravityBrawlRoom } from "./rooms/GravityBrawlRoom.js";
+import { RoomRegistry } from "./rooms/RoomRegistry.js";
+import { registerMatchmakingRoutes } from "./http/matchmakingRoutes.js";
+import { registerPrivateRoomRoutes } from "./http/privateRoomRoutes.js";
 import type pino from "pino";
 
 export interface BootstrapOptions {
@@ -19,6 +22,7 @@ export interface ServerContext {
   gameServer: Server;
   logger: pino.Logger;
   tickMetrics: TickMetricsTracker;
+  registry: RoomRegistry;
   getHealthStats: () => { activeRooms: number; activeHumans: number };
   setHealthStatsProvider: (fn: () => { activeRooms: number; activeHumans: number }) => void;
   listen: (port?: number) => Promise<number>;
@@ -28,6 +32,7 @@ export interface ServerContext {
 export function createGameServerApp(options: BootstrapOptions = {}): ServerContext {
   const logger = options.logger ?? createLogger();
   const tickMetrics = new TickMetricsTracker();
+  const registry = new RoomRegistry();
   const app = express();
   const clientOrigin = options.clientOrigin ?? process.env.CLIENT_ORIGIN ?? "http://localhost:3000";
 
@@ -40,10 +45,8 @@ export function createGameServerApp(options: BootstrapOptions = {}): ServerConte
   app.use(express.json({ limit: "8kb" }));
 
   const startedAt = Date.now();
-  let statsProvider: () => { activeRooms: number; activeHumans: number } = () => ({
-    activeRooms: 0,
-    activeHumans: 0
-  });
+  let statsProvider: () => { activeRooms: number; activeHumans: number } = () =>
+    registry.getStats();
 
   app.get("/health", (_req, res) => {
     const stats = statsProvider();
@@ -56,6 +59,9 @@ export function createGameServerApp(options: BootstrapOptions = {}): ServerConte
     });
   });
 
+  registerMatchmakingRoutes(app, registry, logger, "gravity_brawl");
+  registerPrivateRoomRoutes(app, registry, logger, "gravity_brawl");
+
   const httpServer = http.createServer(app);
   const gameServer = new Server({
     transport: new WebSocketTransport({
@@ -65,7 +71,8 @@ export function createGameServerApp(options: BootstrapOptions = {}): ServerConte
 
   gameServer.define("gravity_brawl", GravityBrawlRoom, {
     logger,
-    tickMetrics
+    tickMetrics,
+    registry
   });
 
   return {
@@ -74,6 +81,7 @@ export function createGameServerApp(options: BootstrapOptions = {}): ServerConte
     gameServer,
     logger,
     tickMetrics,
+    registry,
     getHealthStats: () => statsProvider(),
     setHealthStatsProvider: (fn) => {
       statsProvider = fn;

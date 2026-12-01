@@ -33,6 +33,7 @@ import {
   type ServerSlotAuthRecord
 } from "./SchemaState.js";
 import { createLogger, type TickMetricsTracker } from "../observability/logger.js";
+import type { RoomRegistry } from "./RoomRegistry.js";
 import type pino from "pino";
 
 export interface RoomCreateOptions {
@@ -41,6 +42,7 @@ export interface RoomCreateOptions {
   configOverrides?: Partial<GameConfig>;
   logger?: pino.Logger;
   tickMetrics?: TickMetricsTracker;
+  registry?: RoomRegistry;
   seed?: number;
   autoStartDelayTicks?: number;
   /** Test-only wall-clock simulation interval override (still advances fixed 1/60s ticks). */
@@ -74,6 +76,7 @@ export class GravityBrawlRoom extends Room<GravityBrawlSchema> {
   public config: GameConfig = { ...DEFAULT_GAME_CONFIG };
   protected logger: pino.Logger = createLogger();
   protected tickMetrics?: TickMetricsTracker;
+  protected registry?: RoomRegistry;
   protected simState!: MatchSimulationState;
   protected rng!: SeededRng;
   protected slotAuth: ServerSlotAuthRecord[] = [];
@@ -89,6 +92,7 @@ export class GravityBrawlRoom extends Room<GravityBrawlSchema> {
     this.config = { ...DEFAULT_GAME_CONFIG, ...(options.configOverrides ?? {}) };
     this.logger = options.logger ?? createLogger();
     this.tickMetrics = options.tickMetrics;
+    this.registry = options.registry;
     this.rng = createSeededRng(options.seed ?? Math.floor(Math.random() * 0xffffffff));
     this.maxClients = this.config.maxSlots;
     this.autoDispose = false;
@@ -100,6 +104,16 @@ export class GravityBrawlRoom extends Room<GravityBrawlSchema> {
     schema.phase = "waiting";
     schema.matchTargetWins = this.config.matchTargetWins;
     this.setState(schema);
+
+    this.registry?.registerRoom(
+      this.roomId,
+      schema.visibility as RoomVisibility,
+      options.roomCode ?? null
+    );
+    if (schema.visibility === "public") {
+      this.phaseTicksRemaining = this.config.publicQueueBackfillTicks;
+      schema.phaseTimerTicks = this.phaseTicksRemaining;
+    }
 
     this.simState = createInitialMatchState(
       this.config,
@@ -310,6 +324,7 @@ export class GravityBrawlRoom extends Room<GravityBrawlSchema> {
     if (consented || this.state.phase === "waiting") {
       this.vacateSlot(slotIdx);
       this.reassignHostIfNeeded();
+      this.registry?.syncHumanCount(this.roomId, this.countOccupiedHumanSlots());
       if (this.countConnectedHumans() === 0) {
         this.closeRoom("NO_HUMANS");
       }
@@ -332,6 +347,7 @@ export class GravityBrawlRoom extends Room<GravityBrawlSchema> {
     if (slotIdx !== -1) {
       this.vacateSlot(slotIdx);
       this.reassignHostIfNeeded();
+      this.registry?.syncHumanCount(this.roomId, this.countOccupiedHumanSlots());
     }
     client.leave(1000);
     if (this.countConnectedHumans() === 0) {
@@ -452,6 +468,7 @@ export class GravityBrawlRoom extends Room<GravityBrawlSchema> {
     this.state.phase = phase;
     this.phaseTicksRemaining = timerTicks;
     this.state.phaseTimerTicks = timerTicks;
+    this.registry?.updateRoomState(this.roomId, phase, this.countOccupiedHumanSlots());
   }
 
   protected onSimulationStep(deltaMs: number): void {
@@ -483,6 +500,20 @@ export class GravityBrawlRoom extends Room<GravityBrawlSchema> {
 
   protected stepSingleTick(): void {
     const phase = this.state.phase as RoomPhase;
+
+    if (
+      phase === "waiting" &&
+      this.state.visibility === "public" &&
+      this.countConnectedHumans() >= 1 &&
+      this.phaseTicksRemaining > 0
+    ) {
+      this.phaseTicksRemaining = Math.max(0, this.phaseTicksRemaining - 1);
+      this.state.phaseTimerTicks = this.phaseTicksRemaining;
+      if (this.phaseTicksRemaining === 0) {
+        this.startMatchWithBotBackfill();
+      }
+      return;
+    }
 
     if (phase === "countdown") {
       this.phaseTicksRemaining = Math.max(0, this.phaseTicksRemaining - 1);
@@ -700,11 +731,26 @@ export class GravityBrawlRoom extends Room<GravityBrawlSchema> {
     }
   }
 
+  override onDispose(): void {
+    this.registry?.unregisterRoom(this.roomId);
+  }
+
   protected closeRoom(reason: string): void {
     if (this.state.phase === "closed") return;
     this.state.phase = "closed";
+    this.registry?.unregisterRoom(this.roomId);
     this.logger.info({ roomId: this.roomId, reason }, "Disposing room");
     void this.disconnect();
+  }
+
+  protected countOccupiedHumanSlots(): number {
+    let count = 0;
+    for (let i = 0; i < this.config.maxSlots; i++) {
+      if (this.state.slots.get(String(i))?.participantType === "human") {
+        count++;
+      }
+    }
+    return count;
   }
 
   protected findFirstEmptySlot(): number {
