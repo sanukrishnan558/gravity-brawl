@@ -11,6 +11,7 @@ import {
   type RoundEndedEvent
 } from "@gravity-brawl/shared";
 import { ProceduralSfx } from "../audio/ProceduralSfx";
+import { CombatControls } from "../components/hud/CombatControls";
 import { GameplayHud } from "../components/hud/GameplayHud";
 import { SpectatorBanner } from "../components/hud/SpectatorBanner";
 import { TouchControls } from "../components/hud/TouchControls";
@@ -387,17 +388,24 @@ export default function HomePage() {
             snapshot={snapshot}
             mySlotIndex={mySlotIndex}
             isSpectator={isSpectator}
+            reducedMotion={reducedMotion}
             onOpenSettings={() => setSettingsOpen(true)}
             onLeaveRoom={() => void handleLeaveRoom()}
           />
           <TouchControls
             disabled={isSpectator || snapshot.phase !== "playing"}
-            dashReady={(myCombatant?.dashCooldownTicks ?? 1) === 0}
-            shoveReady={(myCombatant?.shoveCooldownTicks ?? 1) === 0}
             onMoveVector={setTouchMove}
-            onDash={() => setTouchDashNonce((n) => n + 1)}
-            onShove={() => setTouchShoveNonce((n) => n + 1)}
           />
+          {!isSpectator && (snapshot.phase === "playing" || snapshot.phase === "countdown") && (
+            <CombatControls
+              disabled={snapshot.phase !== "playing"}
+              dashCooldownTicks={myCombatant?.dashCooldownTicks ?? 0}
+              shoveCooldownTicks={myCombatant?.shoveCooldownTicks ?? 0}
+              reducedMotion={reducedMotion}
+              onDash={() => setTouchDashNonce((n) => n + 1)}
+              onShove={() => setTouchShoveNonce((n) => n + 1)}
+            />
+          )}
           <MatchOverlays
             snapshot={snapshot}
             lastRoundEnded={lastRoundEnded}

@@ -44,9 +44,9 @@ export function MatchOverlays({
         role="dialog"
         aria-label="Round Results"
         data-testid="round-results-overlay"
-        className="fixed inset-0 z-30 flex items-center justify-center bg-space-950/75 p-4 backdrop-blur-sm"
+        className="fixed inset-0 z-30 flex items-center justify-center bg-space-950/70 p-4 backdrop-blur-sm"
       >
-        <div className="max-w-md w-full rounded-2xl border-2 border-cyan-400/60 bg-space-900 p-6 text-center shadow-2xl">
+        <div className="max-w-md w-full rounded-2xl border border-cyan-400/60 bg-[#060913]/92 p-6 text-center backdrop-blur-md shadow-neon-cyan">
           <p className="text-xs font-bold uppercase tracking-widest text-cyan-300">
             Round {snapshot.roundNumber} Complete
           </p>
@@ -90,9 +90,9 @@ export function MatchOverlays({
         role="dialog"
         aria-label="Match Results"
         data-testid="match-results-overlay"
-        className="fixed inset-0 z-30 flex items-center justify-center bg-space-950/85 p-4 backdrop-blur-sm"
+        className="fixed inset-0 z-30 flex items-center justify-center bg-space-950/80 p-4 backdrop-blur-sm"
       >
-        <div className="max-w-lg w-full rounded-2xl border-2 border-amber-400/70 bg-space-900 p-6 sm:p-8 text-center shadow-2xl">
+        <div className="max-w-lg w-full rounded-2xl border border-amber-400/75 bg-[#060913]/92 p-6 sm:p-8 text-center backdrop-blur-md shadow-neon-amber">
           <p className="text-xs font-bold uppercase tracking-widest text-amber-300">
             Match Complete
           </p>

@@ -46,9 +46,9 @@ export default function PhaserCanvasImpl({
     const game = new Phaser.Game({
       type: Phaser.CANVAS,
       parent,
-      width: 1040,
-      height: 1040,
-      backgroundColor: "#090d1a",
+      width: 1144,
+      height: 1144,
+      backgroundColor: "#060913",
       scale: {
         mode: Phaser.Scale.FIT,
         autoCenter: Phaser.Scale.CENTER_BOTH

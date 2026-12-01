@@ -4,20 +4,12 @@ import { useEffect, useRef, useState } from "react";
 
 interface TouchControlsProps {
   disabled?: boolean;
-  dashReady: boolean;
-  shoveReady: boolean;
   onMoveVector: (move: { x: number; y: number }) => void;
-  onDash: () => void;
-  onShove: () => void;
 }
 
 export function TouchControls({
   disabled = false,
-  dashReady,
-  shoveReady,
-  onMoveVector,
-  onDash,
-  onShove
+  onMoveVector
 }: TouchControlsProps) {
   const [knobOffset, setKnobOffset] = useState({ x: 0, y: 0 });
   const [showOnViewport, setShowOnViewport] = useState(false);
@@ -41,7 +33,7 @@ export function TouchControls({
     return null;
   }
 
-  const maxRadius = 38;
+  const maxRadius = 32;
 
   const updateStickFromPointer = (clientX: number, clientY: number) => {
     const pad = padRef.current;
@@ -71,10 +63,9 @@ export function TouchControls({
   return (
     <div
       data-testid="touch-controls"
-      aria-label="Touch Controls"
-      className="pointer-events-none fixed inset-x-0 bottom-2 z-30 flex items-end justify-between px-4 pb-1"
+      aria-label="Virtual Touch Joystick"
+      className="pointer-events-none fixed bottom-2 left-2 sm:bottom-4 sm:left-4 z-30 pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)]"
     >
-      {/* Left Virtual Movement Stick */}
       <div
         ref={padRef}
         role="application"
@@ -96,54 +87,17 @@ export function TouchControls({
           }
         }}
         onPointerCancel={resetStick}
-        className="pointer-events-auto relative flex h-28 w-28 touch-none select-none items-center justify-center rounded-full border-2 border-cyan-400/70 bg-space-950/80 shadow-xl"
+        className="pointer-events-auto relative flex h-24 w-24 touch-none select-none items-center justify-center rounded-full border border-slate-500/70 bg-[#0a1019]/92 shadow-[inset_0_1px_0_rgba(255,255,255,0.1),0_8px_22px_rgba(2,6,23,0.75)]"
       >
         <div
           aria-hidden="true"
-          style={{ transform: `translate(${knobOffset.x}px, ${knobOffset.y}px)` }}
-          className="h-11 w-11 rounded-full border-2 border-white bg-cyan-400/90 shadow-lg"
+          className="pointer-events-none absolute inset-3 rounded-full border border-slate-600/60"
         />
-      </div>
-
-      {/* Right Action Buttons (Dash + Shove) */}
-      <div className="pointer-events-auto flex items-center gap-3">
-        <button
-          type="button"
-          data-testid="touch-dash-btn"
-          aria-label="Dash"
-          onPointerDown={(e) => {
-            e.preventDefault();
-            onDash();
-          }}
-          onClick={onDash}
-          className={`flex h-16 w-16 touch-none select-none flex-col items-center justify-center rounded-full border-2 text-xs font-black shadow-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300 ${
-            dashReady
-              ? "border-cyan-300 bg-cyan-500 text-space-950"
-              : "border-slate-500 bg-space-900/90 text-slate-200"
-          }`}
-        >
-          <span>DASH</span>
-          <span className="text-[10px] font-bold">{dashReady ? "RDY" : "WAIT"}</span>
-        </button>
-
-        <button
-          type="button"
-          data-testid="touch-shove-btn"
-          aria-label="Shove"
-          onPointerDown={(e) => {
-            e.preventDefault();
-            onShove();
-          }}
-          onClick={onShove}
-          className={`flex h-16 w-16 touch-none select-none flex-col items-center justify-center rounded-full border-2 text-xs font-black shadow-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-200 ${
-            shoveReady
-              ? "border-amber-200 bg-amber-400 text-space-950"
-              : "border-slate-500 bg-space-900/90 text-slate-200"
-          }`}
-        >
-          <span>SHOVE</span>
-          <span className="text-[10px] font-bold">{shoveReady ? "RDY" : "WAIT"}</span>
-        </button>
+        <div
+          aria-hidden="true"
+          style={{ transform: `translate(${knobOffset.x}px, ${knobOffset.y}px)` }}
+          className="h-10 w-10 rounded-full border-2 border-slate-200 bg-sky-500/90 shadow-lg"
+        />
       </div>
     </div>
   );

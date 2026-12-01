@@ -11,10 +11,27 @@ import { SnapshotInterpolator } from "./SnapshotInterpolator";
 
 interface PlayerVisual {
   container: Phaser.GameObjects.Container;
-  body: Phaser.GameObjects.Arc;
-  visor: Phaser.GameObjects.Triangle;
-  selfRing: Phaser.GameObjects.Arc;
+  shadow: Phaser.GameObjects.Ellipse;
+  selfRing: Phaser.GameObjects.Ellipse;
+  aimArrow: Phaser.GameObjects.Triangle;
+  sprite: Phaser.GameObjects.Sprite;
   label: Phaser.GameObjects.Text;
+  fighterVariant: number;
+  lastLabelText: string;
+  lastIsSelf: boolean | null;
+  prevAlive: boolean;
+  isFalling: boolean;
+  hitUntilTime: number;
+  lastDashTrailAt: number;
+  lastX: number;
+  lastY: number;
+}
+
+interface GravityParticle {
+  dot: Phaser.GameObjects.Rectangle;
+  x: number;
+  y: number;
+  speed: number;
 }
 
 export interface ArenaSceneBridge {
@@ -28,13 +45,16 @@ export class ArenaScene extends Phaser.Scene {
   private readonly interpolator = new SnapshotInterpolator(75);
   private latestSnapshot: RoomSnapshot | null = null;
   private bridge: ArenaSceneBridge | null = null;
+  private sceneReady = false;
 
   private playerVisuals = new Map<number, PlayerVisual>();
+  private gravityParticles: GravityParticle[] = [];
   private arenaRim!: Phaser.GameObjects.Arc;
   private warningRing!: Phaser.GameObjects.Arc;
-  private gravityArrowGroup!: Phaser.GameObjects.Container;
-  private gravityArrowShape!: Phaser.GameObjects.Triangle;
-  private warningArrowShape!: Phaser.GameObjects.Triangle;
+  private gravityBeacon!: Phaser.GameObjects.Triangle;
+  private warningBeacon!: Phaser.GameObjects.Triangle;
+  private prevGravityDir: GravityDirection | null = null;
+  private prevWarningActive: boolean | null = null;
 
   private keys: {
     w?: Phaser.Input.Keyboard.Key;
@@ -90,8 +110,90 @@ export class ArenaScene extends Phaser.Scene {
     this.touchShoveQueued = true;
   }
 
+  preload(): void {
+    this.load.image("arena-station", "/assets/arena-station.png");
+    for (let i = 0; i < DEFAULT_GAME_CONFIG.maxSlots; i++) {
+      this.load.spritesheet(`fighter-${i}`, `/assets/fighters/fighter-${i}.png`, {
+        frameWidth: 96,
+        frameHeight: 96
+      });
+    }
+  }
+
+  private registerFighterAnimations(): void {
+    for (let i = 0; i < DEFAULT_GAME_CONFIG.maxSlots; i++) {
+      const sheetKey = `fighter-${i}`;
+      if (!this.textures.exists(sheetKey)) continue;
+
+      if (!this.anims.exists(`${sheetKey}-idle`)) {
+        this.anims.create({
+          key: `${sheetKey}-idle`,
+          frames: [{ key: sheetKey, frame: 0 }],
+          frameRate: 4,
+          repeat: -1
+        });
+      }
+      if (!this.anims.exists(`${sheetKey}-run`)) {
+        this.anims.create({
+          key: `${sheetKey}-run`,
+          frames: this.anims.generateFrameNumbers(sheetKey, { frames: [1, 2] }),
+          frameRate: 9,
+          repeat: -1
+        });
+      }
+      if (!this.anims.exists(`${sheetKey}-dash`)) {
+        this.anims.create({
+          key: `${sheetKey}-dash`,
+          frames: [{ key: sheetKey, frame: 3 }],
+          frameRate: 12,
+          repeat: 0
+        });
+      }
+      if (!this.anims.exists(`${sheetKey}-shove`)) {
+        this.anims.create({
+          key: `${sheetKey}-shove`,
+          frames: [{ key: sheetKey, frame: 4 }],
+          frameRate: 12,
+          repeat: 0
+        });
+      }
+      if (!this.anims.exists(`${sheetKey}-hit`)) {
+        this.anims.create({
+          key: `${sheetKey}-hit`,
+          frames: [{ key: sheetKey, frame: 5 }],
+          frameRate: 12,
+          repeat: 0
+        });
+      }
+    }
+  }
+
+  private playFighterAnim(sprite: Phaser.GameObjects.Sprite, key: string): void {
+    if (sprite.anims.currentAnim?.key !== key && this.anims.exists(key)) {
+      sprite.play(key, true);
+    }
+  }
+
+  private spawnSparkBurst(x: number, y: number, color: number, count: number, radius: number): void {
+    if (!this.sceneReady || !this.scene || !this.sys?.isActive()) return;
+    const sparks = this.bridge?.reducedMotion ? Math.min(2, count) : count;
+    for (let i = 0; i < sparks; i++) {
+      const angle = (Math.PI * 2 * i) / sparks;
+      const spark = this.add.rectangle(x, y, 5, 5, color, 0.85);
+      this.tweens.add({
+        targets: spark,
+        x: x + Math.cos(angle) * radius,
+        y: y + Math.sin(angle) * radius,
+        scale: 0.2,
+        alpha: 0,
+        duration: this.bridge?.reducedMotion ? 100 : 210,
+        onComplete: () => spark.destroy()
+      });
+    }
+  }
+
   handleCombatEvent(evt: CombatEvent): void {
-    if (!this.scene || !this.sys?.isActive() || !this.latestSnapshot) return;
+    if (!this.sceneReady || !this.scene || !this.sys?.isActive() || !this.latestSnapshot) return;
     const source = this.latestSnapshot.combatants[evt.sourceSlot];
     if (!source) return;
 
@@ -99,111 +201,145 @@ export class ArenaScene extends Phaser.Scene {
     const color = Phaser.Display.Color.HexStringToColor(palette.hex).color;
 
     if (evt.kind === "dash") {
-      const ring = this.add.circle(source.x, source.y, 18, color, 0.55);
+      const burst = this.add.circle(source.x, source.y + 8, 16, 0x38bdf8, 0.38);
       this.tweens.add({
-        targets: ring,
+        targets: burst,
         scale: 2.0,
         alpha: 0,
-        duration: this.bridge?.reducedMotion ? 100 : 220,
-        onComplete: () => ring.destroy()
+        duration: this.bridge?.reducedMotion ? 90 : 200,
+        onComplete: () => burst.destroy()
       });
+      this.spawnSparkBurst(source.x, source.y + 10, 0xbae6fd, 3, 24);
     } else if (evt.kind === "shove_hit") {
       const target =
         evt.targetSlot !== undefined ? this.latestSnapshot.combatants[evt.targetSlot] : undefined;
       const sx = target ? target.x : source.x + source.aimX * 42;
       const sy = target ? target.y : source.y + source.aimY * 42;
-      const wave = this.add.circle(sx, sy, 14, 0xfbbf24, 0.8);
+
+      const wave = this.add.circle(sx, sy, 14);
+      wave.setStrokeStyle(3.5, 0xf59e0b, 0.92);
       this.tweens.add({
         targets: wave,
-        scale: 2.6,
+        scale: 2.7,
         alpha: 0,
-        duration: 240,
+        duration: this.bridge?.reducedMotion ? 100 : 210,
         onComplete: () => wave.destroy()
       });
+      this.spawnSparkBurst(sx, sy, 0xfbbf24, 5, 36);
+
+      if (evt.targetSlot !== undefined) {
+        const targetVis = this.playerVisuals.get(evt.targetSlot);
+        if (targetVis) {
+          targetVis.hitUntilTime = this.time.now + 240;
+          targetVis.sprite.setTint(0xfde68a);
+        }
+      }
+
       if (!this.bridge?.reducedMotion) {
-        this.cameras.main.shake(90, 0.004);
+        this.cameras.main.shake(75, 0.0028);
       }
     } else if (evt.kind === "eliminated") {
-      const burst = this.add.circle(source.x, source.y, 26, color, 0.9);
+      const ringBurst = this.add.circle(source.x, source.y, 24);
+      ringBurst.setStrokeStyle(3, color, 0.85);
       this.tweens.add({
-        targets: burst,
-        scale: 3.2,
+        targets: ringBurst,
+        scale: 2.9,
         alpha: 0,
-        duration: this.bridge?.reducedMotion ? 120 : 350,
-        onComplete: () => burst.destroy()
+        duration: this.bridge?.reducedMotion ? 110 : 300,
+        onComplete: () => ringBurst.destroy()
       });
+      this.spawnSparkBurst(source.x, source.y, color, 5, 48);
       if (!this.bridge?.reducedMotion) {
-        this.cameras.main.shake(140, 0.007);
+        this.cameras.main.shake(110, 0.0045);
       }
     }
   }
 
   create(): void {
     const r = DEFAULT_GAME_CONFIG.arenaRadius;
-    this.cameras.main.setBackgroundColor("#090d1a");
+    this.cameras.main.setBackgroundColor("#060913");
     this.cameras.main.centerOn(0, 0);
 
-    // Subtle sci-fi starfield
-    const bg = this.add.graphics();
-    for (let i = 0; i < 65; i++) {
-      const sx = Math.sin(i * 19.3) * 620;
-      const sy = Math.cos(i * 31.7) * 620;
-      bg.fillStyle(i % 3 === 0 ? 0x22d3ee : 0x94a3b8, 0.35);
-      bg.fillCircle(sx, sy, (i % 2) + 1);
+    if (this.textures.exists("arena-station")) {
+      this.add.image(0, 0, "arena-station");
     }
 
-    // Floating circular arena platform
-    this.add.circle(0, 0, r + 14, 0x0f172a, 0.95);
-    this.add.circle(0, 0, r, 0x16223d, 1);
-
-    const grid = this.add.graphics();
-    grid.lineStyle(1, 0x243258, 0.65);
-    grid.strokeCircle(0, 0, r * 0.35);
-    grid.strokeCircle(0, 0, r * 0.7);
-    grid.lineBetween(-r, 0, r, 0);
-    grid.lineBetween(0, -r, 0, r);
-
+    // Subtle playable-boundary conduit rim & gravity transition warning overlay
     this.arenaRim = this.add.circle(0, 0, r);
-    this.arenaRim.setStrokeStyle(6, 0x22d3ee, 0.95);
+    this.arenaRim.setStrokeStyle(3, 0x38bdf8, 0.48);
 
-    this.warningRing = this.add.circle(0, 0, r + 8);
-    this.warningRing.setStrokeStyle(5, 0xfbbf24, 0);
+    this.warningRing = this.add.circle(0, 0, r + 6);
+    this.warningRing.setStrokeStyle(5, 0xf59e0b, 1);
+    this.warningRing.setAlpha(0);
 
-    // Ambient directional gravity indicator around arena edge
-    this.gravityArrowGroup = this.add.container(0, 0);
-    this.gravityArrowShape = this.add.triangle(0, r + 32, -16, -12, 16, -12, 0, 14, 0x22d3ee, 0.9);
-    this.warningArrowShape = this.add.triangle(0, r + 48, -18, -14, 18, -14, 0, 16, 0xfbbf24, 0);
-    this.gravityArrowGroup.add([this.gravityArrowShape, this.warningArrowShape]);
+    // Lightweight directional atmospheric dust particles
+    this.gravityParticles = [];
+    for (let i = 0; i < 12; i++) {
+      const angle = (i * 2.39996) % (Math.PI * 2);
+      const dist = Math.sqrt((i + 0.5) / 12) * (r * 0.88);
+      const px = Math.cos(angle) * dist;
+      const py = Math.sin(angle) * dist;
+      const dot = this.add.rectangle(px, py, 3, 3, 0x7dd3fc, 0.22);
+      this.gravityParticles.push({ dot, x: px, y: py, speed: 46 + (i % 4) * 14 });
+    }
 
-    // Pre-create 8 player visual containers
+    // Perimeter gravity beacons placed along outer mechanical wall ring
+    this.gravityBeacon = this.add.triangle(0, r + 42, -16, -11, 16, -11, 0, 14, 0x38bdf8, 0.92);
+    this.warningBeacon = this.add.triangle(0, r + 62, -18, -12, 18, -12, 0, 15, 0xf59e0b, 0);
+
+    this.registerFighterAnimations();
+
+    // Pre-create 8 armored combatant rigs
     for (let i = 0; i < DEFAULT_GAME_CONFIG.maxSlots; i++) {
       const palette = PLAYER_PALETTE[i % PLAYER_PALETTE.length]!;
       const color = Phaser.Display.Color.HexStringToColor(palette.hex).color;
 
-      const selfRing = this.add.circle(0, 0, DEFAULT_GAME_CONFIG.playerRadius + 7);
-      selfRing.setStrokeStyle(3, 0xffffff, 0.9);
+      const shadow = this.add.ellipse(0, 17, 40, 18, 0x020617, 0.6);
+
+      // Subtle holographic 2.5D floor base marker for local player distinction
+      const selfRing = this.add.ellipse(0, 16, 48, 22);
+      selfRing.setStrokeStyle(2.5, 0x38bdf8, 0.9);
       selfRing.setVisible(false);
 
-      const body = this.add.circle(0, 0, DEFAULT_GAME_CONFIG.playerRadius, color, 1);
-      body.setStrokeStyle(3, 0x090d1a, 1);
+      // Compact floor directional aim chevron
+      const aimArrow = this.add.triangle(28, 12, -5, -5, -5, 5, 7, 0, color, 0.85);
 
-      const visor = this.add.triangle(16, 0, -6, -8, -6, 8, 12, 0, 0xf8fafc, 0.95);
+      const sheetKey = `fighter-${i}`;
+      const sprite = this.add.sprite(0, 16, sheetKey, 0);
+      sprite.setOrigin(0.5, 0.82);
+      sprite.setScale(0.76);
+
       const label = this.add
-        .text(0, -DEFAULT_GAME_CONFIG.playerRadius - 14, "", {
+        .text(0, -56, "", {
           fontSize: "13px",
           fontStyle: "bold",
-          color: "#f8fafc",
-          stroke: "#090d1a",
-          strokeThickness: 3
+          color: "#f1f5f9",
+          stroke: "#060913",
+          strokeThickness: 4
         })
         .setOrigin(0.5);
 
-      const container = this.add.container(0, 0, [selfRing, body, visor, label]);
+      const container = this.add.container(0, 0, [shadow, selfRing, aimArrow, sprite, label]);
       container.setVisible(false);
-      this.playerVisuals.set(i, { container, body, visor, selfRing, label });
+      this.playerVisuals.set(i, {
+        container,
+        shadow,
+        selfRing,
+        aimArrow,
+        sprite,
+        label,
+        fighterVariant: i,
+        lastLabelText: "",
+        lastIsSelf: null,
+        prevAlive: false,
+        isFalling: false,
+        hitUntilTime: 0,
+        lastDashTrailAt: 0,
+        lastX: 0,
+        lastY: 0
+      });
     }
 
-    // Keyboard bindings
     const kb = this.input.keyboard;
     if (kb) {
       this.keys = {
@@ -224,6 +360,8 @@ export class ArenaScene extends Phaser.Scene {
     this.input.on("pointerdown", () => {
       this.touchShoveQueued = true;
     });
+
+    this.sceneReady = true;
   }
 
   private directionToAngle(dir: GravityDirection): number {
@@ -239,38 +377,140 @@ export class ArenaScene extends Phaser.Scene {
     }
   }
 
-  override update(time: number): void {
+  private directionVector(dir: GravityDirection): { gx: number; gy: number } {
+    switch (dir) {
+      case "down":
+        return { gx: 0, gy: 1 };
+      case "left":
+        return { gx: -1, gy: 0 };
+      case "up":
+        return { gx: 0, gy: -1 };
+      case "right":
+        return { gx: 1, gy: 0 };
+    }
+  }
+
+  private triggerFallingElimination(vis: PlayerVisual, vx: number, vy: number): void {
+    vis.isFalling = true;
+    vis.container.setVisible(true);
+    vis.shadow.setVisible(false);
+    vis.selfRing.setVisible(false);
+    vis.aimArrow.setVisible(false);
+    vis.label.setVisible(false);
+
+    if (this.bridge?.reducedMotion) {
+      vis.container.setVisible(false);
+      vis.isFalling = false;
+      return;
+    }
+
+    const driftMag = Math.max(1, Math.hypot(vx, vy));
+    const pushX = (vx / driftMag) * 58;
+    const pushY = (vy / driftMag) * 58 + 36;
+
+    this.tweens.add({
+      targets: vis.container,
+      x: vis.lastX + pushX,
+      y: vis.lastY + pushY,
+      scale: 0.22,
+      alpha: 0,
+      angle: vis.sprite.flipX ? -45 : 45,
+      duration: 420,
+      ease: "Quad.easeIn",
+      onComplete: () => {
+        vis.isFalling = false;
+        vis.container.setVisible(false);
+        vis.container.setScale(1);
+        vis.container.setAlpha(1);
+        vis.container.setAngle(0);
+      }
+    });
+  }
+
+  override update(time: number, delta: number): void {
     this.bridge?.onFpsSample?.(this.game.loop.actualFps);
 
     const snapshot = this.latestSnapshot;
     if (!snapshot) return;
 
-    // Update arena gravity telegraphs
-    this.gravityArrowShape.setRotation(0);
-    const activeAngle = this.directionToAngle(snapshot.gravity.direction);
     const r = DEFAULT_GAME_CONFIG.arenaRadius;
-    this.gravityArrowShape.setPosition(
-      -Math.sin(activeAngle) * (r + 30),
-      Math.cos(activeAngle) * (r + 30)
-    );
-    this.gravityArrowShape.setRotation(activeAngle);
 
-    if (snapshot.gravity.warningActive) {
-      const pulse = this.bridge?.reducedMotion ? 0.85 : 0.45 + 0.55 * Math.abs(Math.sin(time * 0.015));
-      this.warningRing.setStrokeStyle(6, 0xfbbf24, pulse);
-      const nextAngle = this.directionToAngle(snapshot.gravity.nextDirection);
-      this.warningArrowShape.setPosition(
-        -Math.sin(nextAngle) * (r + 48),
-        Math.cos(nextAngle) * (r + 48)
+    // Trigger subtle directional transition pulse when gravity vector changes
+    if (this.prevGravityDir !== null && this.prevGravityDir !== snapshot.gravity.direction) {
+      if (!this.bridge?.reducedMotion) {
+        const shiftWave = this.add.circle(0, 0, r * 0.94);
+        shiftWave.setStrokeStyle(4, 0x38bdf8, 0.75);
+        this.tweens.add({
+          targets: shiftWave,
+          scale: 1.09,
+          alpha: 0,
+          duration: 280,
+          onComplete: () => shiftWave.destroy()
+        });
+      }
+    }
+    this.prevGravityDir = snapshot.gravity.direction;
+
+    // Update atmospheric particles flowing along server gravity direction
+    const dtSec = Math.min(0.05, delta / 1000);
+    const { gx, gy } = this.directionVector(snapshot.gravity.direction);
+    const motionFactor = this.bridge?.reducedMotion ? 0 : 1;
+    const maxParticleR = r * 0.9;
+    const warningChanged = this.prevWarningActive !== snapshot.gravity.warningActive;
+    if (warningChanged) {
+      this.prevWarningActive = snapshot.gravity.warningActive;
+      const pColor = snapshot.gravity.warningActive ? 0xf59e0b : 0x7dd3fc;
+      for (const p of this.gravityParticles) {
+        p.dot.setFillStyle(pColor, motionFactor > 0 ? 0.24 : 0.1);
+      }
+      this.arenaRim.setStrokeStyle(
+        snapshot.gravity.warningActive ? 4 : 3,
+        snapshot.gravity.warningActive ? 0xf59e0b : 0x38bdf8,
+        snapshot.gravity.warningActive ? 0.88 : 0.48
       );
-      this.warningArrowShape.setRotation(nextAngle);
-      this.warningArrowShape.setAlpha(pulse);
-    } else {
-      this.warningRing.setStrokeStyle(5, 0xfbbf24, 0);
-      this.warningArrowShape.setAlpha(0);
     }
 
-    // Interpolate and render combatants
+    if (motionFactor > 0) {
+      for (const p of this.gravityParticles) {
+        p.x += gx * p.speed * dtSec;
+        p.y += gy * p.speed * dtSec;
+        if (Math.hypot(p.x, p.y) > maxParticleR) {
+          if (gx !== 0) {
+            p.x = -gx * maxParticleR * 0.85;
+            p.y = ((p.y + maxParticleR) % (maxParticleR * 1.4)) - maxParticleR * 0.7;
+          } else {
+            p.y = -gy * maxParticleR * 0.85;
+            p.x = ((p.x + maxParticleR) % (maxParticleR * 1.4)) - maxParticleR * 0.7;
+          }
+        }
+        p.dot.setPosition(p.x, p.y);
+      }
+    }
+
+    // Update outer wall gravity beacons
+    const activeAngle = this.directionToAngle(snapshot.gravity.direction);
+    this.gravityBeacon.setPosition(
+      -Math.sin(activeAngle) * (r + 42),
+      Math.cos(activeAngle) * (r + 42)
+    );
+    this.gravityBeacon.setRotation(activeAngle);
+
+    if (snapshot.gravity.warningActive) {
+      const pulse = this.bridge?.reducedMotion ? 0.85 : 0.4 + 0.6 * Math.abs(Math.sin(time * 0.015));
+      this.warningRing.setAlpha(pulse);
+      const nextAngle = this.directionToAngle(snapshot.gravity.nextDirection);
+      this.warningBeacon.setPosition(
+        -Math.sin(nextAngle) * (r + 62),
+        Math.cos(nextAngle) * (r + 62)
+      );
+      this.warningBeacon.setRotation(nextAngle);
+      this.warningBeacon.setAlpha(pulse);
+    } else if (warningChanged) {
+      this.warningRing.setAlpha(0);
+      this.warningBeacon.setAlpha(0);
+    }
+
+    // Interpolate and render 8 armored combatant rigs
     const interpolated = this.interpolator.sample();
     const mySlot = this.bridge?.mySlotIndex ?? -1;
     let selfPos: { x: number; y: number } | null = null;
@@ -280,33 +520,125 @@ export class ArenaScene extends Phaser.Scene {
       const slotInfo = snapshot.slots[c.slotIndex];
       if (!vis) continue;
 
-      const visible = c.alive && slotInfo !== undefined && slotInfo.participantType !== "empty";
-      vis.container.setVisible(visible);
-      if (!visible) continue;
+      const occupied = slotInfo !== undefined && slotInfo.participantType !== "empty";
+      const alive = c.alive && occupied;
 
-      vis.container.setPosition(c.x, c.y);
-      const aimAngle = Math.atan2(c.aimY, c.aimX);
-      vis.visor.setPosition(Math.cos(aimAngle) * 15, Math.sin(aimAngle) * 15);
-      vis.visor.setRotation(aimAngle);
+      // Trigger falling animation on live -> eliminated transition
+      if (vis.prevAlive && !alive && occupied && !vis.isFalling) {
+        this.triggerFallingElimination(vis, c.vx, c.vy);
+      }
+      vis.prevAlive = alive;
 
-      const isSelf = c.slotIndex === mySlot;
-      vis.selfRing.setVisible(isSelf);
-      vis.label.setText(slotInfo?.displayName || `P${c.slotIndex + 1}`);
-      if (isSelf) {
-        selfPos = { x: c.x, y: c.y };
+      if (!alive) {
+        if (!vis.isFalling) {
+          vis.container.setVisible(false);
+        }
+        continue;
       }
 
-      if (c.dashActive) {
-        vis.body.setScale(1.15);
-      } else if (c.shoveActive) {
-        vis.body.setScale(1.22);
+      if (vis.isFalling) {
+        // Respawned in a new round while tween was lingering
+        this.tweens.killTweensOf(vis.container);
+        vis.isFalling = false;
+        vis.container.setScale(1);
+        vis.container.setAlpha(1);
+        vis.container.setAngle(0);
+      }
+
+      vis.container.setVisible(true);
+      vis.shadow.setVisible(true);
+      vis.aimArrow.setVisible(true);
+      vis.label.setVisible(true);
+
+      vis.lastX = c.x;
+      vis.lastY = c.y;
+      vis.container.setPosition(c.x, c.y);
+
+      // 2.5D orientation: horizontal flip + subtle vertical aim tilt + 360° floor aim indicator
+      const aimAngle = Math.atan2(c.aimY, c.aimX);
+      const facingLeft = c.aimX < -0.05;
+      vis.sprite.setFlipX(facingLeft);
+      vis.sprite.setRotation(
+        this.bridge?.reducedMotion ? 0 : Math.max(-0.22, Math.min(0.22, c.aimY * 0.22)) * (facingLeft ? -1 : 1)
+      );
+      vis.aimArrow.setPosition(Math.cos(aimAngle) * 28, 13 + Math.sin(aimAngle) * 14);
+      vis.aimArrow.setRotation(aimAngle);
+
+      const isSelf = c.slotIndex === mySlot;
+      const nextText = slotInfo?.displayName || `P${c.slotIndex + 1}`;
+      if (vis.lastLabelText !== nextText) {
+        vis.lastLabelText = nextText;
+        vis.label.setText(nextText);
+      }
+      if (vis.lastIsSelf !== isSelf) {
+        vis.lastIsSelf = isSelf;
+        vis.selfRing.setVisible(isSelf);
+        vis.label.setColor(isSelf ? "#38bdf8" : "#f1f5f9");
       } else {
-        vis.body.setScale(1);
+        vis.selfRing.setVisible(isSelf);
+      }
+
+      if (isSelf) {
+        selfPos = { x: c.x, y: c.y };
+        vis.selfRing.setScale(this.bridge?.reducedMotion ? 1 : 1 + 0.035 * Math.sin(time * 0.006));
+      }
+
+      // Select animation state based on server-authoritative flags & velocity
+      const variantKey = `fighter-${(slotInfo?.colorIndex ?? c.slotIndex) % DEFAULT_GAME_CONFIG.maxSlots}`;
+      if (vis.fighterVariant !== ((slotInfo?.colorIndex ?? c.slotIndex) % DEFAULT_GAME_CONFIG.maxSlots)) {
+        vis.fighterVariant = (slotInfo?.colorIndex ?? c.slotIndex) % DEFAULT_GAME_CONFIG.maxSlots;
+        vis.sprite.setTexture(variantKey);
+      }
+
+      if (time > vis.hitUntilTime) {
+        vis.sprite.clearTint();
+      }
+
+      const speed = Math.hypot(c.vx, c.vy);
+      if (c.shoveActive) {
+        this.playFighterAnim(vis.sprite, `${variantKey}-shove`);
+        vis.sprite.setScale(0.8);
+      } else if (c.dashActive) {
+        this.playFighterAnim(vis.sprite, `${variantKey}-dash`);
+        vis.sprite.setScale(0.78);
+        if (!this.bridge?.reducedMotion && time - vis.lastDashTrailAt > 48) {
+          vis.lastDashTrailAt = time;
+          const ghost = this.add.sprite(c.x, c.y + 16, variantKey, 3);
+          ghost.setOrigin(0.5, 0.82);
+          ghost.setScale(0.74);
+          ghost.setFlipX(facingLeft);
+          ghost.setTint(0x38bdf8);
+          ghost.setAlpha(0.32);
+          this.tweens.add({
+            targets: ghost,
+            alpha: 0,
+            duration: 150,
+            onComplete: () => ghost.destroy()
+          });
+        }
+      } else if (time < vis.hitUntilTime) {
+        this.playFighterAnim(vis.sprite, `${variantKey}-hit`);
+        vis.sprite.setScale(0.76);
+      } else if (speed > 28) {
+        this.playFighterAnim(vis.sprite, `${variantKey}-run`);
+        vis.sprite.setScale(0.76);
+      } else {
+        this.playFighterAnim(vis.sprite, `${variantKey}-idle`);
+        vis.sprite.setScale(0.76);
       }
     }
 
-    // Sample and emit player inputs when actively playing
-    if (snapshot.phase === "playing" && this.bridge && time - this.lastInputSentAt >= 15) {
+    // Sample and emit player inputs when actively playing (~45 Hz baseline + immediate action bursts, safely under 65/s server cap)
+    const dashDown = Boolean(this.keys.space?.isDown || this.keys.shift?.isDown);
+    const shoveDown = Boolean(this.keys.keyE?.isDown);
+    const dashTrigger = (dashDown && !this.dashWasDown) || this.touchDashQueued;
+    const shoveTrigger = (shoveDown && !this.shoveWasDown) || this.touchShoveQueued;
+
+    if (
+      snapshot.phase === "playing" &&
+      this.bridge &&
+      (dashTrigger || shoveTrigger || time - this.lastInputSentAt >= 22)
+    ) {
       this.lastInputSentAt = time;
       let moveX = this.touchMove.x;
       let moveY = this.touchMove.y;
@@ -330,12 +662,6 @@ export class ArenaScene extends Phaser.Scene {
         this.lastAim = { x: moveX / mag, y: moveY / mag };
       }
 
-      const dashDown = Boolean(this.keys.space?.isDown || this.keys.shift?.isDown);
-      const shoveDown = Boolean(this.keys.keyE?.isDown);
-
-      const dashTrigger = (dashDown && !this.dashWasDown) || this.touchDashQueued;
-      const shoveTrigger = (shoveDown && !this.shoveWasDown) || this.touchShoveQueued;
-
       this.dashWasDown = dashDown;
       this.shoveWasDown = shoveDown;
       this.touchDashQueued = false;
@@ -349,6 +675,11 @@ export class ArenaScene extends Phaser.Scene {
         dash: dashTrigger,
         shove: shoveTrigger
       });
+    } else if (snapshot.phase !== "playing") {
+      this.dashWasDown = dashDown;
+      this.shoveWasDown = shoveDown;
+      this.touchDashQueued = false;
+      this.touchShoveQueued = false;
     }
   }
 }
