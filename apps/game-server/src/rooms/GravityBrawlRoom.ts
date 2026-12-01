@@ -322,11 +322,20 @@ export class GravityBrawlRoom extends Room<GravityBrawlSchema> {
     if (slotIdx === -1) return;
 
     if (consented || this.state.phase === "waiting") {
+      const wasHost = slotIdx === this.state.hostSlot;
       this.vacateSlot(slotIdx);
+      if (this.state.visibility === "private" && this.state.phase === "match_results" && wasHost) {
+        this.handlePrivateMatchResultsHostLeave();
+        return;
+      }
       this.reassignHostIfNeeded();
       this.registry?.syncHumanCount(this.roomId, this.countOccupiedHumanSlots());
       if (this.countConnectedHumans() === 0) {
         this.closeRoom("NO_HUMANS");
+        return;
+      }
+      if (this.state.phase === "match_results") {
+        this.evaluateMatchResultsRematch();
       }
       return;
     }
@@ -344,15 +353,56 @@ export class GravityBrawlRoom extends Room<GravityBrawlSchema> {
 
   protected handleExplicitLeave(client: Client): void {
     const slotIdx = this.findSlotBySession(client.sessionId);
+    const wasHost = slotIdx !== -1 && slotIdx === this.state.hostSlot;
     if (slotIdx !== -1) {
       this.vacateSlot(slotIdx);
+    }
+    client.leave(1000);
+    if (this.state.visibility === "private" && this.state.phase === "match_results" && wasHost) {
+      this.handlePrivateMatchResultsHostLeave();
+      return;
+    }
+    if (slotIdx !== -1) {
       this.reassignHostIfNeeded();
       this.registry?.syncHumanCount(this.roomId, this.countOccupiedHumanSlots());
     }
-    client.leave(1000);
     if (this.countConnectedHumans() === 0) {
       this.closeRoom("NO_HUMANS");
+      return;
     }
+    if (this.state.phase === "match_results") {
+      this.evaluateMatchResultsRematch();
+    }
+  }
+
+  protected handlePrivateMatchResultsHostLeave(): void {
+    this.state.hostSlot = -1;
+    let nextHost = -1;
+    let earliestConnect = Number.POSITIVE_INFINITY;
+    for (const auth of this.slotAuth) {
+      const slot = this.state.slots.get(String(auth.slotIndex));
+      if (
+        slot &&
+        slot.participantType === "human" &&
+        slot.connectionStatus === "connected" &&
+        auth.rematchVoted &&
+        auth.connectedAtMs < earliestConnect
+      ) {
+        earliestConnect = auth.connectedAtMs;
+        nextHost = auth.slotIndex;
+      }
+    }
+
+    if (nextHost === -1) {
+      this.closeRoom("NO_REMATCH_HOST_LEFT");
+      return;
+    }
+
+    this.state.hostSlot = nextHost;
+    const nextSlot = this.state.slots.get(String(nextHost));
+    if (nextSlot) nextSlot.isHost = true;
+    this.registry?.syncHumanCount(this.roomId, this.countOccupiedHumanSlots());
+    this.evaluateMatchResultsRematch();
   }
 
   protected vacateSlot(slotIdx: number): void {
@@ -412,7 +462,11 @@ export class GravityBrawlRoom extends Room<GravityBrawlSchema> {
         const slot = this.state.slots.get(String(i))!;
         const auth = this.slotAuth[i]!;
         if (slot.participantType === "human" && !auth.rematchVoted) {
+          const nonVoterSession = auth.sessionId;
           this.vacateSlot(i);
+          if (nonVoterSession) {
+            this.clients.find((c) => c.sessionId === nonVoterSession)?.leave(1000);
+          }
         } else if (slot.participantType === "bot") {
           this.vacateSlot(i);
         } else if (slot.participantType === "human") {
@@ -422,6 +476,7 @@ export class GravityBrawlRoom extends Room<GravityBrawlSchema> {
         }
       }
       this.reassignHostIfNeeded();
+      this.registry?.syncHumanCount(this.roomId, this.countOccupiedHumanSlots());
     }
 
     this.fillEmptySlotsWithBots();
@@ -435,6 +490,31 @@ export class GravityBrawlRoom extends Room<GravityBrawlSchema> {
     this.state.roundNumber = 1;
     this.state.winnerSlot = -1;
     this.enterPhase("countdown", this.config.countdownTicks);
+  }
+
+  protected resetPrivateRoomToWaitingForRematch(): void {
+    for (let i = 0; i < this.config.maxSlots; i++) {
+      const slot = this.state.slots.get(String(i))!;
+      const auth = this.slotAuth[i]!;
+      if (slot.participantType === "human" && !auth.rematchVoted) {
+        const nonVoterSession = auth.sessionId;
+        this.vacateSlot(i);
+        if (nonVoterSession) {
+          this.clients.find((c) => c.sessionId === nonVoterSession)?.leave(1000);
+        }
+      } else if (slot.participantType === "bot") {
+        this.vacateSlot(i);
+      } else if (slot.participantType === "human") {
+        slot.roundWins = 0;
+        slot.eliminations = 0;
+        auth.rematchVoted = false;
+      }
+    }
+    this.reassignHostIfNeeded();
+    this.registry?.syncHumanCount(this.roomId, this.countOccupiedHumanSlots());
+    this.state.roundNumber = 1;
+    this.state.winnerSlot = -1;
+    this.enterPhase("waiting", 0);
   }
 
   protected fillEmptySlotsWithBots(): void {
@@ -460,7 +540,11 @@ export class GravityBrawlRoom extends Room<GravityBrawlSchema> {
       return s?.participantType === "human" && s.connectionStatus === "connected";
     });
     if (connectedHumans.length > 0 && connectedHumans.every((h) => h.rematchVoted)) {
-      this.startMatchWithBotBackfill(true);
+      if (this.state.visibility === "private") {
+        this.resetPrivateRoomToWaitingForRematch();
+      } else {
+        this.startMatchWithBotBackfill(true);
+      }
     }
   }
 
